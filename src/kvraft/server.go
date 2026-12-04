@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"bytes"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -49,9 +50,11 @@ type KVServer struct {
 	maxraftstate int // snapshot if log grows this big
 
 	// Your definitions here.
-	db      map[string]string
-	lastSeq map[int64]int
-	waitChs map[int]chan OpResult
+	db          map[string]string
+	lastSeq     map[int64]int
+	waitChs     map[int]chan OpResult
+	persister   *raft.Persister
+	lastApplied int
 }
 
 func (kv *KVServer) submitOp(op Op) OpResult {
@@ -134,6 +137,20 @@ func (kv *KVServer) killed() bool {
 func (kv *KVServer) applier(applyCh chan raft.ApplyMsg) {
 	for !kv.killed() {
 		msg := <-applyCh
+		// 处理 Snapshot 情况
+		if msg.SnapshotValid {
+			kv.mu.Lock()
+			kv.lastApplied = msg.SnapshotIndex
+			if kv.rf.CondInstallSnapshot(msg.SnapshotTerm, msg.SnapshotIndex, msg.Snapshot) {
+				r := bytes.NewBuffer(msg.Snapshot)
+				d := labgob.NewDecoder(r)
+				d.Decode(&kv.db)
+				d.Decode(&kv.lastSeq)
+			}
+			kv.mu.Unlock()
+			continue
+		}
+
 		if !msg.CommandValid {
 			continue
 		}
@@ -164,10 +181,31 @@ func (kv *KVServer) applier(applyCh chan raft.ApplyMsg) {
 			kv.lastSeq[op.ClientId] = op.SeqId
 		}
 
+		kv.lastApplied = msg.CommandIndex
 		if ch, ok := kv.waitChs[msg.CommandIndex]; ok {
 			ch <- res
 		}
 		kv.mu.Unlock()
+	}
+}
+
+// maxraftstate 与 persister.RaftStateSize() 的单位进行比较
+// 靠近时需使用 rf.Snapshot() 进行快照
+// maxraftstate == -1 时不需要快照
+func (kv *KVServer) checkSnapshot() {
+	for !kv.killed() {
+		kv.mu.Lock()
+		if kv.persister.RaftStateSize() > kv.maxraftstate {
+			// 进行快照
+			w := new(bytes.Buffer)
+			e := labgob.NewEncoder(w)
+			e.Encode(kv.db)
+			e.Encode(kv.lastSeq)
+			data := w.Bytes()
+			kv.rf.Snapshot(kv.lastApplied, data)
+		}
+		kv.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -199,9 +237,15 @@ func StartKVServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persiste
 	kv.db = make(map[string]string)
 	kv.lastSeq = make(map[int64]int)
 	kv.waitChs = make(map[int]chan OpResult)
+	kv.persister = persister
+	kv.lastApplied = 0
 
 	// You may need initialization code here.
 	go kv.applier(kv.applyCh)
+
+	if kv.maxraftstate != -1 {
+		go kv.checkSnapshot()
+	}
 
 	return kv
 }
