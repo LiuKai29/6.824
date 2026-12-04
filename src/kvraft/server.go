@@ -1,15 +1,17 @@
 package kvraft
 
 import (
-	"6.824/labgob"
-	"6.824/labrpc"
-	"6.824/raft"
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"6.824/labgob"
+	"6.824/labrpc"
+	"6.824/raft"
 )
 
-const Debug = false
+const Debug = true
 
 func DPrintf(format string, a ...interface{}) (n int, err error) {
 	if Debug {
@@ -18,11 +20,23 @@ func DPrintf(format string, a ...interface{}) (n int, err error) {
 	return
 }
 
-
 type Op struct {
 	// Your definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
+
+	OpType   string // "Get", "Put", "Append"
+	Key      string
+	Value    string
+	ClientId int64
+	SeqId    int
+}
+
+type OpResult struct {
+	ClientId int64
+	SeqId    int
+	Value    string
+	Err      Err
 }
 
 type KVServer struct {
@@ -35,18 +49,69 @@ type KVServer struct {
 	maxraftstate int // snapshot if log grows this big
 
 	// Your definitions here.
+	db      map[string]string
+	lastSeq map[int64]int
+	waitChs map[int]chan OpResult
 }
 
+func (kv *KVServer) submitOp(op Op) OpResult {
+	index, _, isLeader := kv.rf.Start(op)
+	if !isLeader {
+		return OpResult{Err: ErrWrongLeader}
+	}
+
+	kv.mu.Lock()
+	ch := make(chan OpResult, 1)
+	if kv.waitChs != nil {
+		kv.waitChs[index] = ch
+	}
+	kv.mu.Unlock()
+
+	defer func() {
+		kv.mu.Lock()
+		delete(kv.waitChs, index)
+		kv.mu.Unlock()
+	}()
+
+	select {
+	case res := <-ch:
+		// 防止旧 Leader 提交失败后，相同 index 被新 Leader 的其他命令覆盖
+		if res.ClientId != op.ClientId || res.SeqId != op.SeqId {
+			return OpResult{Err: ErrWrongLeader}
+		}
+		return res
+	case <-time.After(500 * time.Millisecond):
+		return OpResult{Err: ErrWrongLeader}
+	}
+}
 
 func (kv *KVServer) Get(args *GetArgs, reply *GetReply) {
 	// Your code here.
+	op := Op{
+		OpType:   "Get",
+		Key:      args.Key,
+		ClientId: args.ClientId,
+		SeqId:    args.SeqId,
+	}
+	res := kv.submitOp(op)
+	reply.Err = res.Err
+	reply.Value = res.Value
+
 }
 
 func (kv *KVServer) PutAppend(args *PutAppendArgs, reply *PutAppendReply) {
 	// Your code here.
+	op := Op{
+		OpType:   args.Op,
+		Key:      args.Key,
+		Value:    args.Value,
+		ClientId: args.ClientId,
+		SeqId:    args.SeqId,
+	}
+	res := kv.submitOp(op)
+	reply.Err = res.Err
 }
 
-//
 // the tester calls Kill() when a KVServer instance won't
 // be needed again. for your convenience, we supply
 // code to set rf.dead (without needing a lock),
@@ -55,7 +120,6 @@ func (kv *KVServer) PutAppend(args *PutAppendArgs, reply *PutAppendReply) {
 // code to Kill(). you're not required to do anything
 // about this, but it may be convenient (for example)
 // to suppress debug output from a Kill()ed instance.
-//
 func (kv *KVServer) Kill() {
 	atomic.StoreInt32(&kv.dead, 1)
 	kv.rf.Kill()
@@ -67,7 +131,46 @@ func (kv *KVServer) killed() bool {
 	return z == 1
 }
 
-//
+func (kv *KVServer) applier(applyCh chan raft.ApplyMsg) {
+	for !kv.killed() {
+		msg := <-applyCh
+		if !msg.CommandValid {
+			continue
+		}
+
+		op := msg.Command.(Op)
+		kv.mu.Lock()
+
+		res := OpResult{
+			ClientId: op.ClientId,
+			SeqId:    op.SeqId,
+			Err:      OK,
+		}
+
+		if op.OpType == "Get" {
+			if val, ok := kv.db[op.Key]; ok {
+				res.Value = val
+			} else {
+				res.Err = ErrNoKey
+			}
+		} else if op.SeqId > kv.lastSeq[op.ClientId] {
+			// 防止过时的 Put / Append 请求被重复执行
+			switch op.OpType {
+			case "Put":
+				kv.db[op.Key] = op.Value
+			case "Append":
+				kv.db[op.Key] += op.Value
+			}
+			kv.lastSeq[op.ClientId] = op.SeqId
+		}
+
+		if ch, ok := kv.waitChs[msg.CommandIndex]; ok {
+			ch <- res
+		}
+		kv.mu.Unlock()
+	}
+}
+
 // servers[] contains the ports of the set of
 // servers that will cooperate via Raft to
 // form the fault-tolerant key/value service.
@@ -80,7 +183,6 @@ func (kv *KVServer) killed() bool {
 // you don't need to snapshot.
 // StartKVServer() must return quickly, so it should start goroutines
 // for any long-running work.
-//
 func StartKVServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persister, maxraftstate int) *KVServer {
 	// call labgob.Register on structures you want
 	// Go's RPC library to marshall/unmarshall.
@@ -94,8 +196,12 @@ func StartKVServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persiste
 
 	kv.applyCh = make(chan raft.ApplyMsg)
 	kv.rf = raft.Make(servers, me, persister, kv.applyCh)
+	kv.db = make(map[string]string)
+	kv.lastSeq = make(map[int64]int)
+	kv.waitChs = make(map[int]chan OpResult)
 
 	// You may need initialization code here.
+	go kv.applier(kv.applyCh)
 
 	return kv
 }
