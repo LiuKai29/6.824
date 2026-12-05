@@ -4,14 +4,21 @@ package shardctrler
 // Shardctrler clerk.
 //
 
-import "6.824/labrpc"
-import "time"
-import "crypto/rand"
-import "math/big"
+import (
+	"crypto/rand"
+	"math/big"
+	"time"
+
+	"6.824/labrpc"
+)
 
 type Clerk struct {
 	servers []*labrpc.ClientEnd
 	// Your data here.
+
+	clientId int64
+	seqId    int
+	leaderId int
 }
 
 func nrand() int64 {
@@ -25,6 +32,9 @@ func MakeClerk(servers []*labrpc.ClientEnd) *Clerk {
 	ck := new(Clerk)
 	ck.servers = servers
 	// Your code here.
+	ck.clientId = nrand()
+	ck.seqId = 0
+	ck.leaderId = 0
 	return ck
 }
 
@@ -46,9 +56,12 @@ func (ck *Clerk) Query(num int) Config {
 }
 
 func (ck *Clerk) Join(servers map[int][]string) {
-	args := &JoinArgs{}
-	// Your code here.
-	args.Servers = servers
+	ck.seqId++
+	args := &JoinArgs{
+		Servers:  servers,
+		ClientId: ck.clientId,
+		SeqId:    ck.seqId,
+	}
 
 	for {
 		// try each known server.
@@ -58,15 +71,19 @@ func (ck *Clerk) Join(servers map[int][]string) {
 			if ok && reply.WrongLeader == false {
 				return
 			}
+			ck.leaderId = (ck.leaderId + 1) % len(ck.servers)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 func (ck *Clerk) Leave(gids []int) {
-	args := &LeaveArgs{}
-	// Your code here.
-	args.GIDs = gids
+	ck.seqId++
+	args := &LeaveArgs{
+		GIDs:     gids,
+		ClientId: ck.clientId,
+		SeqId:    ck.seqId,
+	}
 
 	for {
 		// try each known server.
@@ -76,16 +93,20 @@ func (ck *Clerk) Leave(gids []int) {
 			if ok && reply.WrongLeader == false {
 				return
 			}
+			ck.leaderId = (ck.leaderId + 1) % len(ck.servers)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 func (ck *Clerk) Move(shard int, gid int) {
-	args := &MoveArgs{}
-	// Your code here.
-	args.Shard = shard
-	args.GID = gid
+	ck.seqId++
+	args := &MoveArgs{
+		Shard:    shard,
+		GID:      gid,
+		ClientId: ck.clientId,
+		SeqId:    ck.seqId,
+	}
 
 	for {
 		// try each known server.
@@ -95,6 +116,7 @@ func (ck *Clerk) Move(shard int, gid int) {
 			if ok && reply.WrongLeader == false {
 				return
 			}
+			ck.leaderId = (ck.leaderId + 1) % len(ck.servers)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
