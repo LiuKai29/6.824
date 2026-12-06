@@ -46,3 +46,14 @@ type GetReply struct {
 	Err   Err
 	Value string
 }
+
+type PullShardArgs struct {
+	ConfigNum int
+	Shard     int
+}
+
+type PullShardReply struct {
+	Err     Err
+	Data    map[string]string
+	LastSeq map[int64]int
+}

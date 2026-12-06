@@ -12,15 +12,45 @@ import (
 	"6.824/shardctrler"
 )
 
+const (
+	OpGet          = "Get"
+	OpPut          = "Put"
+	OpAppend       = "Append"
+	OpConfigChange = "ConfigChange"
+	OpInsertShard  = "InsertShard"
+)
+
+type ShardStatus int
+
+const (
+	Serving   ShardStatus = iota // 正常对外提供服务
+	Pulling                      // 正在从旧组拉取数据，暂不服务
+	BePulling                    // 已不再属于本组，保留数据等待新组拉取
+)
+
+type Shard struct {
+	Data   map[string]string
+	Status ShardStatus
+}
+
 type Op struct {
 	// Your definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
-	OpType   string // "Get", "Put", "Append"
+	OpType   string
 	Key      string
 	Value    string
 	ClientId int64
 	SeqId    int
+
+	// ConfigChange
+	Config shardctrler.Config
+
+	// InsertShard
+	ConfigNum int
+	Shard     int
+	ShardData map[string]string
+	LastSeq   map[int64]int
 }
 
 type OpResult struct {
@@ -43,11 +73,17 @@ type ShardKV struct {
 	// Your definitions here.
 	dead        int32 // set by Kill()
 	mck         *shardctrler.Clerk
-	db          map[string]string
+	shards      [shardctrler.NShards]Shard
 	lastSeq     map[int64]int
 	waitChs     map[int]chan OpResult
 	persister   *raft.Persister
 	lastApplied int
+	config      shardctrler.Config
+	prevConfig  shardctrler.Config
+}
+
+func (kv *ShardKV) canServeLocked(shard int) bool {
+	return kv.config.Shards[shard] == kv.gid && kv.shards[shard].Status == Serving
 }
 
 func (kv *ShardKV) submitOp(op Op) OpResult {
@@ -82,8 +118,16 @@ func (kv *ShardKV) submitOp(op Op) OpResult {
 }
 
 func (kv *ShardKV) Get(args *GetArgs, reply *GetReply) {
+	kv.mu.Lock()
+	if !kv.canServeLocked(key2shard(args.Key)) {
+		kv.mu.Unlock()
+		reply.Err = ErrWrongGroup
+		return
+	}
+	kv.mu.Unlock()
+
 	op := Op{
-		OpType:   "Get",
+		OpType:   OpGet,
 		Key:      args.Key,
 		ClientId: args.ClientId,
 		SeqId:    args.SeqId,
@@ -94,6 +138,14 @@ func (kv *ShardKV) Get(args *GetArgs, reply *GetReply) {
 }
 
 func (kv *ShardKV) PutAppend(args *PutAppendArgs, reply *PutAppendReply) {
+	kv.mu.Lock()
+	if !kv.canServeLocked(key2shard(args.Key)) {
+		kv.mu.Unlock()
+		reply.Err = ErrWrongGroup
+		return
+	}
+	kv.mu.Unlock()
+
 	op := Op{
 		OpType:   args.Op,
 		Key:      args.Key,
@@ -103,6 +155,31 @@ func (kv *ShardKV) PutAppend(args *PutAppendArgs, reply *PutAppendReply) {
 	}
 	res := kv.submitOp(op)
 	reply.Err = res.Err
+}
+
+func (kv *ShardKV) PullShard(args *PullShardArgs, reply *PullShardReply) {
+	if _, isLeader := kv.rf.GetState(); !isLeader {
+		reply.Err = ErrWrongLeader
+		return
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	if kv.config.Num < args.ConfigNum {
+		reply.Err = ErrWrongLeader
+		return
+	}
+
+	reply.Err = OK
+	reply.Data = make(map[string]string, len(kv.shards[args.Shard].Data))
+	for k, v := range kv.shards[args.Shard].Data {
+		reply.Data[k] = v
+	}
+	reply.LastSeq = make(map[int64]int, len(kv.lastSeq))
+	for cid, seq := range kv.lastSeq {
+		reply.LastSeq[cid] = seq
+	}
 }
 
 // the tester calls Kill() when a ShardKV instance won't
@@ -120,6 +197,81 @@ func (kv *ShardKV) killed() bool {
 	return z == 1
 }
 
+func (kv *ShardKV) applyClientOpLocked(op Op) OpResult {
+	res := OpResult{
+		ClientId: op.ClientId,
+		SeqId:    op.SeqId,
+		Err:      OK,
+	}
+
+	shard := key2shard(op.Key)
+	if !kv.canServeLocked(shard) {
+		res.Err = ErrWrongGroup
+		return res
+	}
+
+	if op.OpType == OpGet {
+		if val, ok := kv.shards[shard].Data[op.Key]; ok {
+			res.Value = val
+		} else {
+			res.Err = ErrNoKey
+		}
+		return res
+	}
+
+	if op.SeqId > kv.lastSeq[op.ClientId] {
+		if kv.shards[shard].Data == nil {
+			kv.shards[shard].Data = make(map[string]string)
+		}
+		switch op.OpType {
+		case OpPut:
+			kv.shards[shard].Data[op.Key] = op.Value
+		case OpAppend:
+			kv.shards[shard].Data[op.Key] += op.Value
+		}
+		kv.lastSeq[op.ClientId] = op.SeqId
+	}
+	return res
+}
+
+func (kv *ShardKV) applyConfigChangeLocked(newConfig shardctrler.Config) {
+	if newConfig.Num != kv.config.Num+1 {
+		return
+	}
+	kv.prevConfig = kv.config
+	kv.config = newConfig
+	for s := 0; s < shardctrler.NShards; s++ {
+		oldGid := kv.prevConfig.Shards[s]
+		newGid := kv.config.Shards[s]
+		if oldGid != kv.gid && newGid == kv.gid {
+			if oldGid == 0 {
+				kv.shards[s].Status = Serving
+			} else {
+				kv.shards[s].Status = Pulling
+			}
+		} else if oldGid == kv.gid && newGid != kv.gid {
+			kv.shards[s].Status = BePulling
+		}
+	}
+}
+
+func (kv *ShardKV) applyInsertShardLocked(op Op) {
+	if op.ConfigNum != kv.config.Num || kv.shards[op.Shard].Status != Pulling {
+		return
+	}
+	newData := make(map[string]string, len(op.ShardData))
+	for k, v := range op.ShardData {
+		newData[k] = v
+	}
+	kv.shards[op.Shard].Data = newData
+	kv.shards[op.Shard].Status = Serving
+	for cid, seq := range op.LastSeq {
+		if seq > kv.lastSeq[cid] {
+			kv.lastSeq[cid] = seq
+		}
+	}
+}
+
 func (kv *ShardKV) applier() {
 	for !kv.killed() {
 		msg := <-kv.applyCh
@@ -130,11 +282,18 @@ func (kv *ShardKV) applier() {
 				kv.lastApplied = msg.SnapshotIndex
 				r := bytes.NewBuffer(msg.Snapshot)
 				d := labgob.NewDecoder(r)
-				var db map[string]string
+				var shards [shardctrler.NShards]Shard
 				var lastSeq map[int64]int
-				if d.Decode(&db) == nil && d.Decode(&lastSeq) == nil {
-					kv.db = db
+				var config shardctrler.Config
+				var prevConfig shardctrler.Config
+				if d.Decode(&shards) == nil &&
+					d.Decode(&lastSeq) == nil &&
+					d.Decode(&config) == nil &&
+					d.Decode(&prevConfig) == nil {
+					kv.shards = shards
 					kv.lastSeq = lastSeq
+					kv.config = config
+					kv.prevConfig = prevConfig
 				}
 			}
 			kv.mu.Unlock()
@@ -148,27 +307,14 @@ func (kv *ShardKV) applier() {
 		op := msg.Command.(Op)
 		kv.mu.Lock()
 
-		res := OpResult{
-			ClientId: op.ClientId,
-			SeqId:    op.SeqId,
-			Err:      OK,
-		}
-
-		if op.OpType == "Get" {
-			if val, ok := kv.db[op.Key]; ok {
-				res.Value = val
-			} else {
-				res.Err = ErrNoKey
-			}
-		} else if op.SeqId > kv.lastSeq[op.ClientId] {
-			// 防止过时的 Put / Append 请求被重复执行
-			switch op.OpType {
-			case "Put":
-				kv.db[op.Key] = op.Value
-			case "Append":
-				kv.db[op.Key] += op.Value
-			}
-			kv.lastSeq[op.ClientId] = op.SeqId
+		var res OpResult
+		switch op.OpType {
+		case OpGet, OpPut, OpAppend:
+			res = kv.applyClientOpLocked(op)
+		case OpConfigChange:
+			kv.applyConfigChangeLocked(op.Config)
+		case OpInsertShard:
+			kv.applyInsertShardLocked(op)
 		}
 
 		kv.lastApplied = msg.CommandIndex
@@ -176,6 +322,86 @@ func (kv *ShardKV) applier() {
 			ch <- res
 		}
 		kv.mu.Unlock()
+	}
+}
+
+func (kv *ShardKV) configPoller() {
+	for !kv.killed() {
+		if _, isLeader := kv.rf.GetState(); isLeader {
+			kv.mu.Lock()
+			canPullNext := true
+			for s := 0; s < shardctrler.NShards; s++ {
+				if kv.shards[s].Status == Pulling {
+					canPullNext = false
+					break
+				}
+			}
+			nextNum := kv.config.Num + 1
+			kv.mu.Unlock()
+
+			if canPullNext {
+				newConfig := kv.mck.Query(nextNum)
+				if newConfig.Num == nextNum {
+					kv.rf.Start(Op{
+						OpType: OpConfigChange,
+						Config: newConfig,
+					})
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+}
+
+func (kv *ShardKV) pullShards() {
+	for !kv.killed() {
+		if _, isLeader := kv.rf.GetState(); isLeader {
+			kv.mu.Lock()
+			type pullTask struct {
+				shard   int
+				servers []string
+			}
+			var tasks []pullTask
+			configNum := kv.config.Num
+			for s := 0; s < shardctrler.NShards; s++ {
+				if kv.shards[s].Status == Pulling {
+					gid := kv.prevConfig.Shards[s]
+					srvs := kv.prevConfig.Groups[gid]
+					srvsCopy := make([]string, len(srvs))
+					copy(srvsCopy, srvs)
+					tasks = append(tasks, pullTask{shard: s, servers: srvsCopy})
+				}
+			}
+			kv.mu.Unlock()
+
+			var wg sync.WaitGroup
+			for _, task := range tasks {
+				wg.Add(1)
+				go func(t pullTask) {
+					defer wg.Done()
+					args := PullShardArgs{
+						ConfigNum: configNum,
+						Shard:     t.shard,
+					}
+					for _, srvName := range t.servers {
+						srv := kv.make_end(srvName)
+						var reply PullShardReply
+						if srv.Call("ShardKV.PullShard", &args, &reply) && reply.Err == OK {
+							kv.rf.Start(Op{
+								OpType:    OpInsertShard,
+								ConfigNum: configNum,
+								Shard:     t.shard,
+								ShardData: reply.Data,
+								LastSeq:   reply.LastSeq,
+							})
+							return
+						}
+					}
+				}(task)
+			}
+			wg.Wait()
+		}
+		time.Sleep(80 * time.Millisecond)
 	}
 }
 
@@ -187,8 +413,10 @@ func (kv *ShardKV) checkSnapshot() {
 		if kv.maxraftstate != -1 && kv.lastApplied > 0 && kv.persister.RaftStateSize() > kv.maxraftstate {
 			w := new(bytes.Buffer)
 			e := labgob.NewEncoder(w)
-			e.Encode(kv.db)
+			e.Encode(kv.shards)
 			e.Encode(kv.lastSeq)
+			e.Encode(kv.config)
+			e.Encode(kv.prevConfig)
 			data := w.Bytes()
 			kv.rf.Snapshot(kv.lastApplied, data)
 		}
@@ -227,6 +455,7 @@ func StartServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persister,
 	// call labgob.Register on structures you want
 	// Go's RPC library to marshall/unmarshall.
 	labgob.Register(Op{})
+	labgob.Register(shardctrler.Config{})
 
 	kv := new(ShardKV)
 	kv.me = me
@@ -237,7 +466,12 @@ func StartServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persister,
 
 	// Your initialization code here.
 	kv.mck = shardctrler.MakeClerk(kv.ctrlers)
-	kv.db = make(map[string]string)
+	for s := 0; s < shardctrler.NShards; s++ {
+		kv.shards[s] = Shard{
+			Data:   make(map[string]string),
+			Status: Serving,
+		}
+	}
 	kv.lastSeq = make(map[int64]int)
 	kv.waitChs = make(map[int]chan OpResult)
 	kv.persister = persister
@@ -247,6 +481,8 @@ func StartServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persister,
 	kv.rf = raft.Make(servers, me, persister, kv.applyCh)
 
 	go kv.applier()
+	go kv.configPoller()
+	go kv.pullShards()
 	if kv.maxraftstate != -1 {
 		go kv.checkSnapshot()
 	}
